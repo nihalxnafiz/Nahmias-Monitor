@@ -18,6 +18,9 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 )
 
+# If True, fetch_html will use Playwright to render JS pages when needed.
+USE_PLAYWRIGHT = False
+
 
 @dataclass
 class StockSnapshot:
@@ -58,7 +61,33 @@ def requests_session_with_retries(retries: int = 3, backoff: float = 0.5) -> req
     return session
 
 
-def fetch_html(url: str, timeout: int = 20) -> str:
+def fetch_html_playwright(url: str, timeout: int = 30) -> str:
+    """Fetch page HTML using Playwright (synchronous)."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as e:
+        raise RuntimeError("Playwright is not installed. Install with 'pip install playwright' and run 'python -m playwright install'") from e
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(user_agent=USER_AGENT)
+        page.goto(url, timeout=timeout * 1000, wait_until='networkidle')
+        content = page.content()
+        browser.close()
+        return content
+
+
+def fetch_html(url: str, timeout: int = 20, use_playwright: Optional[bool] = None) -> str:
+    """Fetch HTML using requests by default, or Playwright when use_playwright is True.
+
+    If use_playwright is None, the global USE_PLAYWRIGHT flag determines behavior.
+    """
+    if use_playwright is None:
+        use_playwright = USE_PLAYWRIGHT
+
+    if use_playwright:
+        return fetch_html_playwright(url, timeout=max(timeout, 30))
+
     session = requests_session_with_retries()
     headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/xhtml+xml"}
     r = session.get(url, headers=headers, timeout=timeout)
@@ -260,6 +289,7 @@ def parse_args():
     p.add_argument("--cooldown", "-c", type=int, default=600, help="Cooldown in seconds to avoid duplicate alerts per size")
     p.add_argument("--keywords", "-k", help="Comma-separated keywords to search for in product titles or descriptions (enables keyword scan mode)")
     p.add_argument("--scan-urls", "-S", nargs="+", help="One or more listing/search URLs to scan when using keywords")
+    p.add_argument("--use-playwright", action="store_true", help="Use Playwright to render pages (JS-heavy sites). Requires playwright installed and browsers downloaded")
     return p.parse_args()
 
 
@@ -308,6 +338,8 @@ def determine_alerts(prev_snapshot: Optional[Dict[str, Any]], curr_snapshot: Dic
 
 def main():
     args = parse_args()
+    global USE_PLAYWRIGHT
+    USE_PLAYWRIGHT = getattr(args, 'use_playwright', False)
     webhook_url = args.webhook or os.environ.get("NAHMIAS_WEBHOOK")
     if not webhook_url:
         print("Error: No webhook provided. Use --webhook or set NAHMIAS_WEBHOOK in the environment.")

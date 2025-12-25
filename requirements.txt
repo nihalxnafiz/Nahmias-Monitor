@@ -1,3 +1,5 @@
 requests==2.31.0
 beautifulsoup4==4.12.2
 urllib3==2.1.0
+pytest==7.4.3
+playwright==1.41.1
