@@ -27,6 +27,10 @@ class StockSnapshot:
 
 
 def load_state(path: str) -> Optional[Dict[str, Any]]:
+    """Load the full state file which contains the last snapshot and last_alerts timestamps.
+
+    Returns a dict like: {"snapshot": {...}, "last_alerts": {url: {size: ts}}}
+    """
     try:
         with open(path, "r") as f:
             return json.load(f)
@@ -195,9 +199,13 @@ def diff(prev: Optional[Dict[str, Any]], curr: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def send_discord_webhook(webhook_url: str, snapshot: StockSnapshot, change: str) -> None:
+def send_discord_webhook(webhook_url: str, snapshot: StockSnapshot, change: str, sizes_to_report: Optional[Dict[str,int]] = None) -> None:
+    # sizes_to_report: subset of sizes to include in the alert. If None, include all parsed sizes.
+    if sizes_to_report is None:
+        sizes_to_report = snapshot.sizes
+
     sizes_lines = []
-    for size, qty in snapshot.sizes.items():
+    for size, qty in sizes_to_report.items():
         if qty > 0:
             sizes_lines.append(f"**{size}**: {qty}")
         else:
@@ -226,16 +234,64 @@ def send_discord_webhook(webhook_url: str, snapshot: StockSnapshot, change: str)
 def parse_args():
     p = argparse.ArgumentParser(description="Nahmias product monitor -> Discord webhook")
     p.add_argument("--url", "-u", help="Product URL to monitor", required=True)
-    p.add_argument("--webhook", "-w", help="Discord webhook URL", required=True)
+    p.add_argument("--webhook", "-w", help="Discord webhook URL (or set NAHMIAS_WEBHOOK env var)")
     p.add_argument("--state", "-s", default="state.json", help="Path to state file")
     p.add_argument("--interval", "-i", type=int, default=30, help="Base polling interval in seconds")
+    p.add_argument("--cooldown", "-c", type=int, default=600, help="Cooldown in seconds to avoid duplicate alerts per size")
     return p.parse_args()
+
+
+def determine_alerts(prev_snapshot: Optional[Dict[str, Any]], curr_snapshot: Dict[str, Any], last_alerts: Dict[str, Dict[str, float]], cooldown: int) -> Dict[str, int]:
+    """Return a dict of sizes that should trigger alerts (size -> qty) according to cooldown.
+
+    last_alerts is a mapping: {url: {size: timestamp}}
+    """
+    now = time.time()
+    url = curr_snapshot.get("url")
+    prev_sizes = (prev_snapshot or {}).get("sizes", {})
+    curr_sizes = curr_snapshot.get("sizes", {})
+
+    to_alert: Dict[str, int] = {}
+    url_alerts = last_alerts.get(url, {})
+
+    # If overall in_stock changed, alert for all sizes (subject to cooldown)
+    if prev_snapshot is None or prev_snapshot.get("in_stock") != curr_snapshot.get("in_stock"):
+        # include all sizes that haven't been alerted recently
+        for size, qty in curr_sizes.items():
+            last_ts = url_alerts.get(size) or 0
+            if now - last_ts >= cooldown:
+                to_alert[size] = qty
+        # Also mark a special __all__ key if we alerted any
+        return to_alert
+
+    # Otherwise check sizes differences (newly added sizes or newly available sizes)
+    for size, qty in curr_sizes.items():
+        prev_qty = prev_sizes.get(size)
+        # If size is new or wasn't present before, consider alerting
+        if size not in prev_sizes:
+            last_ts = url_alerts.get(size) or 0
+            if now - last_ts >= cooldown:
+                to_alert[size] = qty
+        else:
+            # if previously there was some marker of unavailable vs available, we could compare
+            # For now, if prev didn't have the size marked as available and curr does, alert
+            # Here sizes are 0 (unknown) by default; we treat presence as reason to alert
+            if prev_qty != qty:
+                last_ts = url_alerts.get(size) or 0
+                if now - last_ts >= cooldown:
+                    to_alert[size] = qty
+
+    return to_alert
 
 
 def main():
     args = parse_args()
     product_url = args.url
-    webhook_url = args.webhook
+    webhook_url = args.webhook or os.environ.get("NAHMIAS_WEBHOOK")
+    if not webhook_url:
+        print("Error: No webhook provided. Use --webhook or set NAHMIAS_WEBHOOK in the environment.")
+        sys.exit(2)
+
     state_path = args.state
 
     print(f"Monitoring: {product_url}")
@@ -247,20 +303,32 @@ def main():
             snap = parse_stock_from_html(product_url, html)
 
             curr = snapshot_to_dict(snap)
-            prev = load_state(state_path)
+            state = load_state(state_path) or {}
+            prev_snapshot = state.get("snapshot")
+            last_alerts = state.get("last_alerts", {})
 
-            change = diff(prev, curr)
-            if change:
-                print(f"Change detected: {change}")
+            # Determine which sizes (if any) to alert about
+            to_alert = determine_alerts(prev_snapshot, curr, last_alerts, args.cooldown)
+
+            if to_alert:
+                change = diff(prev_snapshot, curr) or "changes detected"
+                # send an alert containing only the sizes_to_report
                 try:
-                    send_discord_webhook(webhook_url, snap, change)
-                    print("Discord webhook sent")
+                    send_discord_webhook(webhook_url, snap, change, sizes_to_report=to_alert)
+                    print("Discord webhook sent for sizes:", list(to_alert.keys()))
+                    # update last_alerts timestamps for alerted sizes
+                    now = time.time()
+                    last_alerts.setdefault(curr["url"], {})
+                    for size in to_alert.keys():
+                        last_alerts[curr["url"]][size] = now
+                    # Save snapshot and last_alerts
+                    save_state(state_path, {"snapshot": curr, "last_alerts": last_alerts})
                 except Exception as e:
                     print(f"Failed to send webhook: {e}")
-                # Save state after an alert to avoid spamming
-                save_state(state_path, curr)
             else:
-                print("No change")
+                # No alert necessary; still save the latest snapshot so diffs work next time
+                save_state(state_path, {"snapshot": curr, "last_alerts": last_alerts})
+                print("No alert (no new sizes within cooldown)")
 
         except Exception as e:
             print(f"[error] {e}")
