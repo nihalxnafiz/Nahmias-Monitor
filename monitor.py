@@ -6,6 +6,7 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import Dict, Any, Optional
+from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -172,6 +173,25 @@ def parse_stock_from_html(url: str, html: str) -> StockSnapshot:
     return StockSnapshot(title=title, url=url, in_stock=not sold_out, sizes=sizes)
 
 
+def parse_listing_for_products(base_url: str, html: str) -> list:
+    """Extract candidate product links and titles from a listing/search page.
+
+    This is intentionally heuristic: it returns anchors with non-empty text and absolute URLs.
+    Later we match titles against keywords.
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    products = []
+    for a in soup.find_all("a", href=True):
+        text = a.get_text(" ", strip=True)
+        href = a["href"].strip()
+        if not text or not href:
+            continue
+        # Build absolute URL
+        full = urljoin(base_url, href)
+        products.append({"url": full, "title": text})
+    return products
+
+
 def snapshot_to_dict(s: StockSnapshot) -> Dict[str, Any]:
     return {"title": s.title, "url": s.url, "in_stock": s.in_stock, "sizes": s.sizes}
 
@@ -233,11 +253,13 @@ def send_discord_webhook(webhook_url: str, snapshot: StockSnapshot, change: str,
 
 def parse_args():
     p = argparse.ArgumentParser(description="Nahmias product monitor -> Discord webhook")
-    p.add_argument("--url", "-u", help="Product URL to monitor", required=True)
+    p.add_argument("--url", "-u", help="Product URL to monitor")
     p.add_argument("--webhook", "-w", help="Discord webhook URL (or set NAHMIAS_WEBHOOK env var)")
     p.add_argument("--state", "-s", default="state.json", help="Path to state file")
     p.add_argument("--interval", "-i", type=int, default=30, help="Base polling interval in seconds")
     p.add_argument("--cooldown", "-c", type=int, default=600, help="Cooldown in seconds to avoid duplicate alerts per size")
+    p.add_argument("--keywords", "-k", help="Comma-separated keywords to search for in product titles or descriptions (enables keyword scan mode)")
+    p.add_argument("--scan-urls", "-S", nargs="+", help="One or more listing/search URLs to scan when using keywords")
     return p.parse_args()
 
 
@@ -286,13 +308,89 @@ def determine_alerts(prev_snapshot: Optional[Dict[str, Any]], curr_snapshot: Dic
 
 def main():
     args = parse_args()
-    product_url = args.url
     webhook_url = args.webhook or os.environ.get("NAHMIAS_WEBHOOK")
     if not webhook_url:
         print("Error: No webhook provided. Use --webhook or set NAHMIAS_WEBHOOK in the environment.")
         sys.exit(2)
 
     state_path = args.state
+
+    # If keywords provided, operate in keyword/scan mode
+    if args.keywords:
+        keywords = [k.strip().lower() for k in args.keywords.split(",") if k.strip()]
+        if not keywords:
+            print("No valid keywords provided")
+            sys.exit(2)
+        if not args.scan_urls:
+            print("Error: --scan-urls is required when using --keywords")
+            sys.exit(2)
+
+        print(f"Keyword scan mode enabled. Keywords: {keywords}")
+        print(f"Scanning URLs: {args.scan_urls}")
+
+        while True:
+            try:
+                state = load_state(state_path) or {}
+                last_alerts = state.get("last_alerts", {})
+
+                for scan_url in args.scan_urls:
+                    try:
+                        html = fetch_html(scan_url)
+                    except Exception as e:
+                        print(f"Failed to fetch scan URL {scan_url}: {e}")
+                        continue
+
+                    products = parse_listing_for_products(scan_url, html)
+                    for p in products:
+                        title_lower = p["title"].lower()
+                        matched = [k for k in keywords if k in title_lower]
+                        if not matched:
+                            continue
+
+                        prod_url = p["url"]
+                        now = time.time()
+                        url_alerts = last_alerts.get(prod_url, {})
+                        last_found = url_alerts.get("__found__", 0)
+                        if now - last_found < args.cooldown:
+                            print(f"Skipping {prod_url} (found recently)")
+                            continue
+
+                        # Fetch product page and parse full stock info
+                        try:
+                            prod_html = fetch_html(prod_url)
+                            snap = parse_stock_from_html(prod_url, prod_html)
+                        except Exception as e:
+                            print(f"Failed to fetch/parse product {prod_url}: {e}")
+                            continue
+
+                        # Send webhook for the matched product
+                        try:
+                            change = f"keyword match: {', '.join(matched)}"
+                            send_discord_webhook(webhook_url, snap, change)
+                            print(f"Sent webhook for {prod_url} (keywords: {matched})")
+                            # update last_alerts
+                            last_alerts.setdefault(prod_url, {})
+                            last_alerts[prod_url]["__found__"] = now
+                            save_state(state_path, {"snapshot": state.get("snapshot"), "last_alerts": last_alerts})
+                        except Exception as e:
+                            print(f"Failed to send webhook for {prod_url}: {e}")
+
+                # Respectful jitter between scans
+                sleep_s = args.interval + random.randint(0, max(1, int(args.interval * 0.2)))
+                time.sleep(sleep_s)
+
+            except KeyboardInterrupt:
+                print("Exiting keyword scan mode...")
+                sys.exit(0)
+            except Exception as e:
+                print(f"[error] {e}")
+                time.sleep(5)
+
+    # Otherwise run normal single-product monitor (existing behavior)
+    product_url = args.url
+    if not product_url:
+        print("Error: No product URL provided. Use --url or use --keywords mode.")
+        sys.exit(2)
 
     print(f"Monitoring: {product_url}")
     print(f"State file: {state_path}")
