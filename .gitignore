@@ -1,9 +1,8 @@
-.venv/
+# local runtime files
+monitor.log
+monitor.pid
+state.json
+.venv
 __pycache__/
 *.pyc
-state.json
-.DS_Store
 .env
-.env.*
-.idea/
-.vscode/
